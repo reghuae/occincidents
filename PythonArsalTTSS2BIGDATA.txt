@@ -1,0 +1,451 @@
+# -*- coding: utf-8 -*-
+import dataiku
+import pandas as pd, numpy as np
+from dataiku import pandasutils as pdu
+
+# Read recipe inputs
+SP_Data = dataiku.Folder("xZBC00Wd")
+SP_Data_info = SP_Data.get_info()
+
+
+# Compute recipe outputs
+# TODO: Write here your actual code that computes the outputs
+# NB: DSS supports several # -------------------------------------------------------------------------------- NOTEBOOK-CELL: CODE
+# ==============================================================================
+# ▶  CONFIGURATION — Edit these before running
+# ==============================================================================
+FOLDER_NAME_IN_DATAIKU = "xZBC00Wd"         # managed folder name in the recipe DO NOT CHANGE - but update for production
+SUBFOLDER_NAME         = "Driven KM"        # subfolder to process (e.g. "A")
+HIVE_PREFIX            = "ttss"             # table = <prefix>_<subfolder> (lower) DO NOT CHANGE
+HIVE_DATABASE          = "pta_ttss_statistics"           # target Hive database DO NOT CHANGE
+HIVE_CONNECTION_NAME   = "PTA_pta_ttss_statistics"   # Your HDFS Connection name DO NOT CHANGE
+
+HIVE_TABLE_FORMAT      = "PARQUET"
+CREATE_IF_NOT_EXISTS   = True
+DROP_IF_EXISTS         = True
+DRY_RUN                = False
+
+# ── Testing Guardrail ──────────────────────────────────────────────────────────
+MAX_FILES_TO_PROCESS   = 3                  # Set to -1 to process all files, or N to limit for testing
+
+# ── Schema source ──────────────────────────────────────────────────────────────
+# "first" → infer from the first valid Excel file  (uses SAMPLE_ROWS below)
+# "user"  → use USER_DEFINED_SCHEMA as-is
+SCHEMA_SOURCE = "first"
+
+# Rows sampled from the first file when SCHEMA_SOURCE = "first".
+# Used only for dtype inference — larger = more accurate type detection.
+SAMPLE_ROWS = 1000
+
+# Used only when SCHEMA_SOURCE = "user".
+USER_DEFINED_SCHEMA: dict = {}
+
+# Minimum fraction of schema columns that must exist in each file.
+MIN_COLUMN_OVERLAP = 0.50
+
+# ==============================================================================
+# Silence ALL logging and warnings — must happen before any other import
+# ==============================================================================
+
+import logging
+import warnings
+import http.client
+
+warnings.filterwarnings("ignore")
+http.client.HTTPConnection.debuglevel = 0
+
+_root = logging.getLogger()
+_root.setLevel(logging.CRITICAL)
+for _h in _root.handlers:
+    _h.setLevel(logging.CRITICAL)
+
+for _lg in (
+    "urllib3", "requests", "dataiku", "py4j", "pyhive",
+    "openpyxl", "pandas", "matplotlib", "numexpr", "http",
+    "http.client", "asyncio",
+):
+    logging.getLogger(_lg).setLevel(logging.CRITICAL)
+
+# ==============================================================================
+# Imports
+# ==============================================================================
+
+import re
+import sys
+import time
+from dataclasses import dataclass
+from io import BytesIO
+from typing import Dict, List, Optional, Set, Tuple
+
+import numpy as np
+import pandas as pd
+import dataiku
+
+# ==============================================================================
+# Progress bar with real-time speed metrics (zero dependencies)
+# ==============================================================================
+
+class ProgressBar:
+    _W = 38
+
+    def __init__(self, total: int, desc: str = ""):
+        self.total = max(total, 1)
+        self.desc  = desc
+        self.n     = 0
+        self.start_time = time.time()  # Track initialization timestamp
+        self._draw()
+
+    def _format_time(self, seconds: float) -> str:
+        if seconds is None or seconds < 0:
+            return "--:--"
+        m, s = divmod(int(seconds), 60)
+        return f"{m:02d}:{s:02d}"
+
+    def _draw(self):
+        filled = int(self._W * self.n / self.total)
+        bar    = "█" * filled + "░" * (self._W - filled)
+        pct    = self.n / self.total * 100
+        
+        elapsed_sec = time.time() - self.start_time
+        
+        if self.n > 0:
+            time_per_item = elapsed_sec / self.n
+            remaining_sec = time_per_item * (self.total - self.n)
+            avg_iter_str  = f"{time_per_item:.2f}s"
+        else:
+            remaining_sec = -1
+            avg_iter_str  = "--.--s"
+            
+        elapsed_str = self._format_time(elapsed_sec)
+        remaining_str = self._format_time(remaining_sec) if remaining_sec >= 0 else "--:--"
+
+        print(f"\r  {self.desc:<26} [{bar}] {self.n}/{self.total} ({pct:.0f}%) | "
+              f"Elapsed: {elapsed_str} | Remaining: {remaining_str} | Speed: {avg_iter_str}/it",
+              end="", flush=True)
+
+    def update(self, n: int = 1):
+        self.n = min(self.n + n, self.total)
+        self._draw()
+
+    def close(self):
+        print()
+
+    def __enter__(self): return self
+    def __exit__(self, *_): self.close()
+
+
+# ==============================================================================
+# Data structures & Helpers
+# ==============================================================================
+
+@dataclass
+class FileResult:
+    path:        str
+    status:      str          
+    reason:      str  = ""
+    cols_found:  int  = 0
+    overlap_pct: float = -1.0  
+
+
+VALID_HIVE_TYPES = {"TINYINT", "SMALLINT", "INT", "BIGINT", "FLOAT", "DOUBLE", "DECIMAL", "BOOLEAN", "STRING", "VARCHAR", "CHAR", "TIMESTAMP", "DATE", "BINARY"}
+HIVE_TYPE_PRIORITY: Dict[str, int] = {"STRING": 0, "TIMESTAMP": 1, "DATE": 2, "DOUBLE": 3, "FLOAT": 4, "BIGINT": 5, "INT": 6, "SMALLINT": 7, "TINYINT": 8, "BOOLEAN": 9}
+INT_BOUNDS = {"TINYINT": (-128, 127), "SMALLINT": (-32_768, 32_767), "INT": (-2_147_483_648, 2_147_483_647), "BIGINT": (-9_223_372_036_854_775_808, 9_223_372_036_854_775_807)}
+
+def pandas_dtype_to_hive(dtype) -> str:
+    s = str(dtype).lower()
+    if "int8" in s or "int16" in s: return "SMALLINT"
+    if "int32" in s:                return "INT"
+    if "int" in s:                  return "BIGINT"
+    if "float32" in s:              return "FLOAT"
+    if "float" in s:                return "DOUBLE"
+    if "bool" in s:                 return "BOOLEAN"
+    if "datetime" in s:             return "TIMESTAMP"
+    if "date" in s:                 return "DATE"
+    return "STRING"
+
+def pandas_to_dku_type(hive_type: str) -> str:
+    mapping = {"TINYINT": "int", "SMALLINT": "int", "INT": "int", "BIGINT": "bigint", "FLOAT": "float", "DOUBLE": "double", "DECIMAL": "double", "BOOLEAN": "boolean", "TIMESTAMP": "date", "DATE": "date"}
+    return mapping.get(hive_type.upper(), "string")
+
+def sanitise_col(name: str) -> str:
+    c = re.sub(r"[^\w]+", "_", str(name).strip())
+    c = re.sub(r"_+", "_", c).strip("_")
+    if c and c[0].isdigit(): c = "col_" + c
+    return c.lower() or "unnamed_col"
+
+def smallest_int_type(mn: int, mx: int) -> str:
+    for t in ("TINYINT", "SMALLINT", "INT", "BIGINT"):
+        lo, hi = INT_BOUNDS[t]
+        if lo <= mn and mx <= hi: return t
+    return "BIGINT"
+
+def is_float32_lossless(series: pd.Series) -> bool:
+    nn = series.dropna()
+    if len(nn) == 0: return True
+    return bool(np.array_equal(nn.to_numpy(dtype="float64"), nn.astype("float32").to_numpy(dtype="float64")))
+
+def list_excel_paths(folder, subfolder: str) -> List[str]:
+    prefix = "/" + subfolder.strip("/") + "/"
+    paths  = []
+    for p in folder.list_paths_in_partition():
+        if not p.startswith(prefix): continue
+        tail = p[len(prefix):]
+        if "/" in tail: continue                    
+        if tail.lower().endswith((".xlsx", ".xls", ".xlsm", ".xlsb")): paths.append(p)
+    return sorted(paths)
+
+def _download_df(folder, path: str) -> pd.DataFrame:
+    with folder.get_download_stream(path) as s:
+        raw = s.read()
+    return pd.read_excel(BytesIO(raw), sheet_name=0, dtype=None)
+
+
+# ==============================================================================
+# Low-Memory Schema Extractor
+# ==============================================================================
+
+def schema_from_dataframe(df: pd.DataFrame, sample_rows: int) -> Tuple[Dict[str, str], Dict[str, Tuple[str, str]]]:
+    sample = df.head(sample_rows)
+    raw, col_order, int_stats, float_ok32 = {}, [], {}, {}
+
+    for raw_name, dtype in zip(sample.columns, sample.dtypes):
+        col   = sanitise_col(raw_name)
+        htype = pandas_dtype_to_hive(dtype)
+        raw[col] = htype
+        col_order.append(col)
+        series = sample[raw_name]
+
+        if htype in ("TINYINT", "SMALLINT", "INT", "BIGINT"):
+            try:
+                nn = series.dropna()
+                if len(nn): int_stats[col] = (int(nn.min()), int(nn.max()))
+            except: pass
+        elif htype in ("FLOAT", "DOUBLE"):
+            try: float_ok32[col] = is_float32_lossless(series)
+            except: float_ok32[col] = False
+
+    schema, optimisations = {}, {}
+    for col in col_order:
+        htype = raw[col]
+        new_type = htype
+        if htype in ("BIGINT", "INT", "SMALLINT", "TINYINT") and col in int_stats:
+            mn, mx = int_stats[col]
+            candidate = smallest_int_type(mn, mx)
+            if HIVE_TYPE_PRIORITY.get(candidate, 0) > HIVE_TYPE_PRIORITY.get(htype, 0): new_type = candidate
+        elif htype == "DOUBLE" and float_ok32.get(col, False):
+            new_type = "FLOAT"
+
+        if new_type != htype: optimisations[col] = (htype, new_type)
+        schema[col] = new_type
+
+    return schema, optimisations
+
+
+def schema_from_user(user_dict: dict) -> Dict[str, str]:
+    if not user_dict:
+        raise ValueError("USER_DEFINED_SCHEMA is empty. Set SCHEMA_SOURCE = 'first'.")
+    bad_types = {t for t in user_dict.values() if t.upper() not in VALID_HIVE_TYPES}
+    if bad_types: raise ValueError(f"Unknown Hive types: {bad_types}")
+    return {k: v.upper() for k, v in user_dict.items()}
+
+# ==============================================================================
+# Stream and Process Engine
+# ==============================================================================
+
+def align_and_format_df(df: pd.DataFrame, schema: Dict[str, str]) -> pd.DataFrame:
+    """Formats and aligns columns to match the output schema structure."""
+    df.columns = [sanitise_col(c) for c in df.columns]
+    cols_to_keep = [c for c in schema.keys() if c in df.columns]
+    df_aligned = df[cols_to_keep].copy()
+    
+    for col in schema.keys():
+        if col not in df_aligned.columns:
+            df_aligned[col] = np.nan
+            
+    return df_aligned[list(schema.keys())]
+
+
+# ==============================================================================
+# Final report
+# ==============================================================================
+
+RW = 72
+def _hr(ch="─"): return ch * RW
+def _sec(t):     print(); print(f"  {t}"); print(_hr())
+
+def print_report(excel_paths: List[str], schema_source: str, schema: Dict[str, str], optimisations: Dict[str, Tuple[str, str]], results: List[FileResult], table_name: str):
+    ok, bad = [r for r in results if r.status == "ok"], [r for r in results if r.status == "bad"]
+    def fname(path, maxlen=39):
+        n = path.split("/")[-1]
+        return ("…" + n[-(maxlen - 1):]) if len(n) > maxlen else n
+
+    print("\n" + "═" * RW)
+    print(f"  EXCEL → HIVE (LOW MEMORY STREAM) |  {FOLDER_NAME_IN_DATAIKU}/{SUBFOLDER_NAME}  →  {table_name}")
+    print("═" * RW)
+    _sec("SUMMARY")
+    print(f"    {'Target Hive table':<28} {HIVE_DATABASE}.{table_name}")
+    print(f"    {'HDFS connection':<28} {HIVE_CONNECTION_NAME}")
+    print(f"    {'Files found (Total)':<28} {len(excel_paths)}")
+    print(f"    {'Files processed':<28} {len(results)}")
+    print(f"    {'Files OK Written':<28} {len(ok)}")
+    print(f"    {'Files Skipped (bad)':<28} {len(bad)}")
+    print(f"    {'Total columns':<28} {len(schema)}")
+
+    _sec(f"SCHEMA  ({len(schema)} columns)")
+    for i, (col, htype) in enumerate(schema.items(), 1):
+        from_t = optimisations[col][0] if col in optimisations else ""
+        print(f"  {i:<5} {col:<42} {htype:<12} {from_t}")
+
+
+# ==============================================================================
+# Main
+# ==============================================================================
+
+def main() -> None:
+    table_name = f"{HIVE_PREFIX}_{SUBFOLDER_NAME}".lower()
+    dataset_name = table_name
+
+    print(f"\n  Excel → Hive (Low-Memory Managed) | {FOLDER_NAME_IN_DATAIKU}/{SUBFOLDER_NAME} → {table_name}\n")
+
+    folder = dataiku.Folder(FOLDER_NAME_IN_DATAIKU)
+
+    print("  Scanning folder…", end="", flush=True)
+    excel_paths = list_excel_paths(folder, SUBFOLDER_NAME)
+    print(f"  {len(excel_paths)} total Excel file(s) found.")
+    
+    if MAX_FILES_TO_PROCESS > 0:
+        print(f"  ⚠ Guardrail active: Limiting loop to first {MAX_FILES_TO_PROCESS} file(s).")
+        excel_paths = excel_paths[:MAX_FILES_TO_PROCESS]
+    print()
+
+    if not excel_paths:
+        print(f"  ERROR: No target Excel files specified.")
+        sys.exit(1)
+
+    # ── Step 1: Initialize / Extract Schema ───────────────────────────────────
+    schema: Dict[str, str] = {}
+    optimisations: Dict[str, Tuple[str, str]] = {}
+    first_file_df: Optional[pd.DataFrame] = None
+    first_file_path: Optional[str] = None
+
+    if SCHEMA_SOURCE == "user":
+        schema = schema_from_user(USER_DEFINED_SCHEMA)
+    else:
+        print("  Extracting schema matrix from first file location…")
+        for path in excel_paths:
+            try:
+                first_file_df = _download_df(folder, path)
+                schema, optimisations = schema_from_dataframe(first_file_df, SAMPLE_ROWS)
+                first_file_path = path
+                print(f"  ✓ Schema structural footprint locked from: {path.split('/')[-1]}")
+                break
+            except Exception as e:
+                print(f"  ⚠ Skipped unreadable candidate {path.split('/')[-1]}: {e}")
+                continue
+        
+        if not schema:
+            print("  ERROR: Fails to isolate a readable structural schema blueprint.")
+            sys.exit(1)
+
+    if DRY_RUN:
+        print("  DRY RUN Complete.")
+        return
+
+    # ── Step 2: Drop & Recreate Managed Target Definitions ──────────────────
+    client = dataiku.api_client()
+    project = client.get_project(dataiku.get_custom_variables()["projectKey"])
+
+    if DROP_IF_EXISTS:
+        print(f"  Dropping target model reference {dataset_name}…", end="", flush=True)
+        if dataset_name in [ds["name"] for ds in project.list_datasets()]:
+            try:
+                project.get_dataset(dataset_name).delete(drop_data=True)
+                print("  ✓ Cleared tracking files from HDFS completely.")
+            except:
+                project.get_dataset(dataset_name).delete(drop_data=False)
+                print("  ✓ Cleared layout definition settings parameters only.")
+        else:
+            print("  ✓ (Clean workspace target).")
+
+    print(f"  Creating Dynamic Managed Dataiku Dataset (Hive Mode): {dataset_name}…", end="", flush=True)
+    
+    # Initialize a clean managed dataset entity
+    builder = project.new_managed_dataset(dataset_name)
+    builder.with_store_into(HIVE_CONNECTION_NAME, format_option_id="PARQUET_HIVE")
+    output_ds_managed = builder.create(overwrite=True)
+    
+    # Overwrite connection contexts to route specific table/database definitions
+    ds_definition = output_ds_managed.get_definition()
+    dku_columns = [{"name": col, "type": pandas_to_dku_type(htype)} for col, htype in schema.items()]
+    
+    ds_definition["schema"]["columns"] = dku_columns
+    ds_definition["params"]["mode"] = "HIVE"
+    ds_definition["params"]["database"] = HIVE_DATABASE
+    ds_definition["params"]["table"] = table_name
+    
+    output_ds_managed.set_definition(ds_definition)
+    print("  ✓ Configuration registered as Managed Dataset.\n")
+
+    # Re-initialize handle to execute writes across the fresh managed structure
+    output_dataset = dataiku.Dataset(dataset_name)
+
+    # ── Step 3: Low-Memory Sequential Processing Loop ───────────────────────
+    results: List[FileResult] = []
+    reference_cols = set(schema.keys())
+
+    with ProgressBar(len(excel_paths), desc="Streaming Files sequentially") as bar:
+        for path in excel_paths:
+            fr = FileResult(path=path, status="ok")
+            
+            if path == first_file_path and first_file_df is not None:
+                df = first_file_df
+                first_file_df = None  # Instantly purge reference handle
+            else:
+                try:
+                    df = _download_df(folder, path)
+                except Exception as e:
+                    fr.status, fr.reason = "bad", f"Read error: {e}"
+                    results.append(fr)
+                    bar.update()
+                    continue
+
+            sanitized_cols = [sanitise_col(c) for c in df.columns]
+            file_cols = set(sanitized_cols)
+            fr.cols_found = len(file_cols)
+            
+            matched = file_cols & reference_cols
+            overlap = len(matched) / max(len(reference_cols), 1)
+            fr.overlap_pct = round(overlap * 100, 1)
+
+            if overlap < MIN_COLUMN_OVERLAP:
+                fr.status = "bad"
+                fr.reason = f"Overlap low ({fr.overlap_pct}%)"
+                results.append(fr)
+                bar.update()
+                del df
+                continue
+
+            clean_df = align_and_format_df(df, schema)
+            
+            # Streams structural entries natively step-by-step
+            output_dataset.write_dataframe(clean_df)
+            
+            fr.status = "ok"
+            results.append(fr)
+            bar.update()
+            
+            del df
+            del clean_df
+
+    print_report(excel_paths, SCHEMA_SOURCE, schema, optimisations, results, table_name)
+
+
+if __name__ == "__main__":
+    main()kinds of APIs for reading and writing data. Please see doc.
+
+output2_df = ... # Compute a Pandas dataframe to write into output2
+
+
+# Write recipe outputs
+output2 = dataiku.Dataset("output2")
+output2.write_with_schema(output2_df)
